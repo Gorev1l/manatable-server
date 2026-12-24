@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: manatable
+    runtime: node
+    plan: free
+    region: frankfurt
+    buildCommand: npm install --omit=dev --ignore-scripts
+    startCommand: node cloud.mjs
+    autoDeployTrigger: off
+    envVars:
+      - key: ROOM_KEY
+        generateValue: true
