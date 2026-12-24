@@ -16,13 +16,14 @@ const pictureWire=(()=>{
   }
   const limit=key=>key[1]==='m'?384000:key[1]==='s'?110000:270000
   const chunk=16384,header=42,encoder=new TextEncoder(),decoder=new TextDecoder()
-  // Only two chunks may be outstanding in either direction. A game action can
-  // go straight onto the socket instead of waiting behind a deck of pictures.
-  function link(send,allowed,receive,sent){
+  // Keep the legacy two-packet limit on LAN. Cloud links start small and
+  // grow only while acknowledgements keep up, never queuing a whole deck.
+  function link(send,allowed,receive,sent,limitFlight=2){
     const queue=new Map()
-    let incoming,flight=0
+    const stamps=[]
+    let incoming,flight=0,window=2,best=Infinity,credits=0
     function pump(){
-      while(flight<2&&queue.size){
+      while(flight<window&&queue.size){
         const [key,item]=queue.entries().next().value
         // Decode a local card only when it reaches the front. Closing a large
         // catalog can then discard the rest without reading its images at all.
@@ -37,6 +38,7 @@ const pictureWire=(()=>{
         view.setUint32(38,offset)
         packet.set(part,header)
         flight++
+        if(limitFlight>2)stamps.push(performance.now())
         send(packet.buffer)
         item.offset+=part.length
         if(item.offset===bytes.length){
@@ -56,7 +58,21 @@ const pictureWire=(()=>{
     function read(data){
       const packet=data instanceof Uint8Array?data:new Uint8Array(data)
       if(packet.length===1&&packet[0]===0){
-        if(flight){flight--;pump()}
+        if(flight){
+          flight--
+          if(limitFlight>2){
+            const delay=performance.now()-stamps.shift()
+            best=Math.min(delay,best*1.01)
+            if(delay>best*1.6+35){
+              window=Math.max(2,window-1)
+              credits=0
+            }else if(window<limitFlight&&++credits>=Math.ceil(window/2)){
+              window++
+              credits=0
+            }
+          }
+          pump()
+        }
         return
       }
       if(packet.length<=header||packet.length>header+chunk)return
@@ -82,6 +98,9 @@ const pictureWire=(()=>{
       queue.clear()
       incoming=null
       flight=0
+      stamps.length=credits=0
+      window=2
+      best=Infinity
     }
     return {add,read,keep,reset}
   }

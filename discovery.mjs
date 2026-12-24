@@ -97,13 +97,27 @@ export function checkInvitation(net,address){
       if(socket.readyState<2)socket.terminate()
     }
     socket.on('error',e=>finish({error:e.message.endsWith(': 403')?'CODE':e.code||'HANDSHAKE'}))
-    socket.once('open',()=>socket.send('{"protocol":5,"check":1}'))
+    let sent,rtt
+    const samples=[]
+    function probe(){
+      sent=performance.now()
+      socket.ping('mt')
+    }
+    socket.on('pong',data=>{
+      if(sent==null||data.toString()!=='mt'||socket.readyState!==1)return
+      samples.push(Math.round(performance.now()-sent))
+      if(samples.length<3)return probe()
+      sent=null
+      rtt=samples.sort((a,b)=>a-b)[1]
+      socket.send('{"protocol":5,"check":1}')
+    })
+    socket.once('open',probe)
     socket.once('close',code=>finish({error:code===4003?'CODE':'VERSION'}))
     socket.once('message',raw=>{
       let msg
       try{msg=JSON.parse(raw)}catch{}
       if(msg?.check!==1||typeof msg.waiting!=='boolean')return finish({error:'VERSION'})
-      finish({waiting:msg.waiting,ms:Math.round(performance.now()-start),local:!cloud&&match[1]===net.ip})
+      finish({waiting:msg.waiting,rtt,ms:Math.round(performance.now()-start),local:!cloud&&match[1]===net.ip})
     })
   })
 }

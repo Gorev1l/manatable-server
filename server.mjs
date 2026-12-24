@@ -373,6 +373,7 @@ function sync(room,joining,cue){
         const u={}
         for(let i=0;i<players.length;i++)if(Object.keys(players[i]).length)u[i]=players[i]
         const packet={u,...turnDelta}
+        if(p.ack)packet.ack=p.ack
         if(undo!==prior.undo)packet.undo=undo
         if(redo!==prior.redo)packet.redo=redo
         if(grants!==prior.grants)packet.access=access
@@ -383,7 +384,8 @@ function sync(room,joining,cue){
         continue
       }
     }
-    p.ws.send(JSON.stringify({me,players,round:room.round,...turn,
+    p.ws.send(JSON.stringify({me,players,round:room.round,...turn,ack:p.ack||undefined,
+      fast:!update&&p.fast?1:undefined,
       viewer:me<0?p.playerId:undefined,observers:!update||room.observerList!==observerList?observers:undefined,
       access:access.length?access:undefined,
       undo,redo,update:update||undefined,events:update?added:room.events,
@@ -1153,6 +1155,7 @@ function playAction(room,p,m){
   }
   const kind=cast?'commander':m.op==='shuffle'||m.op==='mulligan'?m.op:null
   sync(room,null,kind?{kind,board:owner.playerId,id:cast?.id}:undefined)
+  return true
 }
 function attach(room,ws){
   let p,alive=true
@@ -1209,6 +1212,8 @@ function attach(room,ws){
       p.sending=false
       p.updates=m.updates===1
       p.compact=p.updates&&m.compact===1
+      p.fast=p.compact&&m.fast===1
+      p.ack=0
       p.control=m.control===1
       p.signals=m.signals===1&&m.media===1
       p.studio=m.studio===1&&p.signals
@@ -1220,7 +1225,8 @@ function attach(room,ws){
         buffer=>{if(ws.readyState===1)ws.send(buffer,{compress:false})},
         key=>p.asked.has(key)&&inUse(room,key)&&Number(key[0])===room.players.indexOf(p),
         (key,bytes)=>cachePicture(room,p,key,bytes),
-        key=>{p.wants.delete(key);p.received.add(key)}
+        key=>{p.wants.delete(key);p.received.add(key)},
+        room.cloud&&p.fast?8:2
       ):null
       p.ws=ws
       sync(room,p)
@@ -1232,7 +1238,14 @@ function attach(room,ws){
       else if(m.op==='sketch')sketch(room,p,m)
       else if(m.op==='watch')watch(room,p,m)
       else if(m.op==='photo')receivePhoto(room,p,m)
-      else playAction(room,p,m)
+      else if(p.fast&&Number.isSafeInteger(m.seq)&&m.seq>0&&
+        ['life','mana','tap','rotate','move','group','untap'].includes(m.op)){
+        // Only the sender receives this receipt, in the same frame as the mutation.
+        p.ack=m.seq
+        const applied=playAction(room,p,m)
+        p.ack=0
+        if(!applied)ws.send(JSON.stringify({rejected:m.seq}))
+      }else playAction(room,p,m)
     }
   })
   ws.on('close',()=>{
