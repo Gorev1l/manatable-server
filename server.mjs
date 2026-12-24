@@ -94,7 +94,7 @@ const visiblePhoto=c=>c.flip?(c.concealed?undefined:c.back):c.photo
 function visiblePhotos(room){
   const photos=new Set()
   function add(c){
-    if(c.flip){if(!c.concealed&&c.back)photos.add(c.back);return}
+    if(c.flip&&!c.bothFaces){if(!c.concealed&&c.back)photos.add(c.back);return}
     if(c.photo)photos.add(c.photo)
     if(c.back)photos.add(c.back)
   }
@@ -218,7 +218,7 @@ function cachePicture(room,owner,photo,bytes){
 // public card; it must never inherit fields from the owner's previous view.
 const concealedCards=new WeakMap()
 function publicCard(c){
-  if(!c.flip)return c
+  if(!c.flip||c.bothFaces)return c
   if(!concealedCards.has(c))concealedCards.set(c,{
     id:c.id,art:0,flip:true,back:visiblePhoto(c),x:c.x,y:c.y,tap:c.tap,rotated:c.rotated,
     count:c.count,marks:c.marks,owner:c.owner
@@ -231,9 +231,9 @@ function views(room,p,i,old){
   // can change independently of the cards and must also invalidate the view.
   if(old?.source===s&&prior.name===p.name&&prior.online===!!p.ws&&prior.playerId===p.playerId&&
     prior.board===p.board&&prior.look===p.look&&prior.control===p.control&&prior.spectator===p.spectator&&
-    prior.voted===p.voted&&prior.skip===p.skip&&prior.extra===extra)return old
+    prior.voted===p.voted&&prior.skip===p.skip&&prior.extra===extra&&prior.turns===p.turns)return old
   const self={...s,openTop:!!s.openTop,name:p.name,online:!!p.ws,playerId:p.playerId,board:p.board,look:p.look,control:p.control,
-    spectator:p.spectator,voted:p.voted,skip:p.skip,extra,
+    spectator:p.spectator,voted:p.voted,skip:p.skip,extra,turns:p.turns,
     damage:s.damage===old?.source.damage?prior.damage:room.players.map((_,j)=>s.damage[j]??0)}
   const other={...self,deck:s.deck.length,hand:s.hand.length,secret:s.secret.length,
     shown:prior?.hand===s.hand?old.other.shown:s.hand.filter(c=>c.shown),
@@ -442,8 +442,11 @@ function advanceTurn(room){
   room.cursor=order.cursor
   room.extras=order.extras
   room.extraTurn=order.extra
+  // The wire sequence rejects duplicate actions. Personal counts live outside
+  // undoable board snapshots and advance only for the seat actually playing.
   room.turn++
   const next=room.players[room.active],s=next.state={...next.state}
+  next.turns++
   // Never restore a pre-draw snapshot into a new turn.
   next.undo=[]
   next.redo=[]
@@ -453,7 +456,7 @@ function advanceTurn(room){
     s.deck=s.deck.slice(0,-1)
     s.hand=[...s.hand,draw]
   }
-  log(room,next,`${order.extra?'Дополнительный ход':'Ход'} ${room.turn} · карты развёрнуты · ${draw?'взята 1 карта':'библиотека пуста'}`,'turn')
+  log(room,next,`${order.extra?'Дополнительный ход':'Ход'} ${next.turns} · карты развёрнуты · ${draw?'взята 1 карта':'библиотека пуста'}`,'turn')
   return true
 }
 
@@ -561,6 +564,7 @@ function waitingAction(room,p,m){
   }else if(m.op==='begin'&&seat===0&&room.players.every(q=>q.ws?.readyState===1&&q.ready)){
     // Seat numbers, image ownership and hands are fixed together, at start.
     for(const [i,q] of room.players.entries()){
+      q.turns=i===room.active?1:0
       q.state=q.list?deal(q.list,i):demo()
       if(q.state.companion)log(room,q,`Компаньон · ${q.state.companion.name}`)
       if(q.training&&!q.list&&room.round===1)practiceField(q.state)
@@ -671,6 +675,7 @@ function mark(c,name,change,set){
 function clearField(c){
   delete c.marks
   delete c.concealed
+  delete c.bothFaces
   delete c.owner
   Object.assign(c,{tap:false,rotated:false,flip:false,count:0})
 }
@@ -743,7 +748,14 @@ const zonesLabel={move:'Перемещение',stack:'В стек',transfer:'П
 function canCompanion(room,p){
   return room.players[room.active]===p&&!room.players.some(q=>q.state.stack.length)
 }
-function action(room,p,{op,id,to,x,y,value,source:seat,turn,faceDown,name,recipient},actor=p){
+// A public reverse face is distinct from a card placed under a sleeve.
+// Older clients never opted in to revealing both sides.
+function showReverse(c,flip,bothFaces){
+  c.flip=flip
+  if(flip&&bothFaces===true&&c.back&&!c.concealed)c.bothFaces=true
+  else delete c.bothFaces
+}
+function action(room,p,{op,id,to,x,y,value,source:seat,turn,faceDown,bothFaces,name,recipient},actor=p){
   if(op==='look'&&p.link){
     const look=pictureWire.look(value)
     if(!look||p.look&&Object.keys({...p.look,...look}).every(k=>look[k]===p.look[k]))return
@@ -866,7 +878,8 @@ function action(room,p,{op,id,to,x,y,value,source:seat,turn,faceDown,name,recipi
       const card={...entry.card}
       if(to==='field'){
         if(!Number.isFinite(x)||!Number.isFinite(y))return
-        Object.assign(card,{x:clamp(x),y:clamp(y),flip:faceDown===true||faceDown==null&&!!card.flip})
+        Object.assign(card,{x:clamp(x),y:clamp(y)})
+        showReverse(card,faceDown===true||faceDown==null&&!!card.flip,bothFaces)
       }else clearField(card)
       place(s,to,[card])
       library='Карта перемещена из стека'
@@ -877,7 +890,7 @@ function action(room,p,{op,id,to,x,y,value,source:seat,turn,faceDown,name,recipi
     if(source==='command')castCommander(s,c)
     s[source].splice(index,1)
     delete c.shown
-    if(c.handBack){c.flip=true;delete c.handBack}
+    if(c.handBack){showReverse(c,true,bothFaces);delete c.handBack}
     c.owner??=room.players.indexOf(p)
     if(c.owner===to)delete c.owner
     const slot=target.state.field.length
@@ -920,7 +933,7 @@ function action(room,p,{op,id,to,x,y,value,source:seat,turn,faceDown,name,recipi
       if(!Number.isFinite(x)||!Number.isFinite(y))return
       if(source==='command')castCommander(s,c)
       Object.assign(c,{x:clamp(x),y:clamp(y)})
-      if(source!=='field')c.flip=faceDown===true
+      if(source!=='field')showReverse(c,faceDown===true,bothFaces)
     }else{
       const owner=room.players[c.owner]
       clearField(c)
@@ -945,7 +958,7 @@ function action(room,p,{op,id,to,x,y,value,source:seat,turn,faceDown,name,recipi
   else if(op==='flip'&&source==='hand')c.handBack=typeof value==='boolean'?value:!c.handBack
   else if(op==='flip' && source==='field'){
     const flipped=typeof value==='boolean'?value:!c.flip
-    if(!!c.flip!==flipped){c.flip=flipped;delete c.concealed}
+    if(!!c.flip!==flipped){showReverse(c,flipped,bothFaces);delete c.concealed}
   }
   else if(op==='loyalty'&&source==='field'&&Number.isInteger(c.loyalty)){
     if(to==='set'&&value===c.loyalty)return true
@@ -1314,7 +1327,7 @@ export function hostTable(host,isPublic=false,port=host.startsWith('127.')?0:gam
   const sockets=new WebSocketServer({host,port,...socketOptions})
   const table={
     summary:()=>({online:room.players.filter(p=>p.ws).length,seats:room.players.length,waiting:room.waiting,
-      watching:room.observers.length,host:room.players[0]?.name||'',turn:room.turn}),
+      watching:room.observers.length,host:room.players[0]?.name||'',turn:room.waiting?1:room.players[room.active].turns}),
     close(){
       for(const ws of sockets.clients)ws.close(4004)
       sockets.close()
